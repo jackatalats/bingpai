@@ -12,6 +12,8 @@ let PORT = +process.argv.slice(2).find(a => /^\d+$/.test(a)) || +process.env.BP_
 // 和局域网模式的区别：可以同时开很多房间，用 4 位房间码加入；不做局域网广播；网页上显示「在线联机」。
 const PUBLIC = process.argv.includes('--public') || process.env.BP_PUBLIC === '1';
 const MAX_ROOMS = 300, MAX_CONNS = 800;
+// 比赛管理（账号、赛程、结果、录像）：只在公网模式下启用，代码在 tour.js
+const TOUR = PUBLIC && fs.existsSync(path.join(__dirname, 'tour.js')) ? require('./tour.js') : null;
 let GAME = process.env.BP_GAME || [path.join(__dirname, 'index.html'), path.join(__dirname, '..', 'index.html')].find(f => fs.existsSync(f)) || path.join(__dirname, 'index.html');
 
 function lanIPs() {
@@ -30,6 +32,7 @@ function page() {
 }
 const server = http.createServer((req, res) => {
   const u = req.url.split('?')[0];
+  if (TOUR && u.startsWith('/api/')) { TOUR.handle(req, res, u); return; }
   if (u === '/' || u === '/index.html') {
     try { const b = page(); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(b); }
     catch (e) { res.writeHead(500); res.end('找不到游戏文件：' + GAME); }
