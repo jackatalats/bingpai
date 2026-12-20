@@ -53,7 +53,7 @@ const server = http.createServer((req, res) => {
     const list = [];
     for (const [name, r] of rooms) { if (!name.startsWith('bzb-') || name === 'bzb-lan') continue;
       for (const c of r.values()) if (c.p && c.p.role === 'host' && c.p.cfg) { const cf = c.p.cfg;
-        list.push({ code: name.slice(4), sc: cf.sc, mode: cf.mode, n: r.size, started: cf.st === 1, map: cf.map && cf.map.n ? String(cf.map.n).slice(0, 24) : '' }); break; } }
+        list.push({ code: name.slice(4), sc: cf.sc, era: [1, 2].includes(cf.era) ? cf.era : 0, mode: cf.mode, n: r.size, started: cf.st === 1, map: cf.map && cf.map.n ? String(cf.map.n).slice(0, 24) : '' }); break; } }
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(list.slice(0, 60)));
   } else if (u === '/info') {
     res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ port: PORT, ips: lanIPs(), rooms: [...rooms.keys()] }));
@@ -136,7 +136,7 @@ server.on('upgrade', (req, sock) => {
 // ---------- 局域网发现：每 1.5 秒广播一次“这里有房间”，同时收听别人的广播 ----------
 function roomSummary() {
   const r = rooms.get('bzb-lan'); if (!r) return null;
-  for (const c of r.values()) if (c.p && c.p.role === 'host' && c.p.cfg) return { sc: c.p.cfg.sc, mode: c.p.cfg.mode, n: r.size, started: c.p.cfg.st === 1 };
+  for (const c of r.values()) if (c.p && c.p.role === 'host' && c.p.cfg) return { sc: c.p.cfg.sc, era: [1, 2].includes(c.p.cfg.era) ? c.p.cfg.era : 0, mode: c.p.cfg.mode, n: r.size, started: c.p.cfg.st === 1 };
   return null;
 }
 const found = new Map(); // "ip:port" -> {ip, port, name, room, at}
