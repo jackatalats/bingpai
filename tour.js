@@ -57,7 +57,7 @@ function newRound(type) {
   const st = D.settings[type] || { size: 'm', mt: 'm' };
   for (const t of teams) {
     const sw = Math.random() < 0.5; // 左右随机
-    D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: sw ? [t[1], t[0]] : t, seed: rid(3), size: st.size, mt: st.mt,
+    D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: sw ? [t[1], t[0]] : t, seed: rid(3), size: st.size, mt: st.mt, era: st.era | 0,
       ready: {}, fac: {}, host: null, room: null, st: 'wait', res: null, reps: {}, rep: false, at: Date.now() });
   }
   save(); return r;
@@ -74,7 +74,7 @@ function who(tok) { const t = tok && D.tokens[tok]; return t ? t : null; }
 function sideOf(m, pid) { return m.t[0].includes(pid) ? 0 : m.t[1].includes(pid) ? 1 : -1; }
 function pub(isAdmin) {
   return { players: D.players.map(p => ({ id: p.id, name: p.name, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
-    matches: D.matches.map(m => ({ id: m.id, round: m.round, type: m.type, t: m.t, seed: m.seed, size: m.size, mt: m.mt, ready: m.ready, fac: m.fac, host: m.host, room: m.room, st: m.st, res: m.res, rep: m.rep, conflict: m.conflict || false })) };
+    matches: D.matches.map(m => ({ id: m.id, round: m.round, type: m.type, t: m.t, seed: m.seed, size: m.size, mt: m.mt, era: m.era != null ? m.era : ((D.settings[m.type] || {}).era | 0), ready: m.ready, fac: m.fac, host: m.host, room: m.room, st: m.st, res: m.res, rep: m.rep, conflict: m.conflict || false })) };
 }
 function settle(m) {
   // 双方各报一次：意见一致就定；只有一方报了，先算暂定；不一致标出来等管理员
@@ -143,7 +143,7 @@ async function handle(req, res, u) {
         else { const win = B.win === 0 || B.win === 1 ? B.win : null; m.res = { win, draw: win == null, pct: null, t: 0, by: 'admin', at: Date.now() }; m.st = 'done'; m.conflict = false; } }
       else if (a === 'reopen') { const m = D.matches.find(x => x.id === B.mid); if (m) { m.ready = {}; m.host = null; m.room = null; m.st = m.res ? 'done' : 'wait'; m.seed = rid(3); } }
       else if (a === 'delround') { const r = D.rounds[D.rounds.length - 1]; if (r) { D.matches = D.matches.filter(m => m.round !== r.id); D.rounds.pop(); } }
-      else if (a === 'settings') { for (const t of ['1v1', '2v2']) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) D.settings[t] = { size: s.size, mt: s.mt }; } }
+      else if (a === 'settings') { for (const t of ['1v1', '2v2']) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; D.settings[t] = { size: s.size, mt: s.mt, era }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; } } } }
       else if (a === 'reset') { const keep = D.players, ad = D.admin; D = fresh(); D.players = keep; D.admin = ad; }
       else return out(res, 400, { err: '未知操作' });
       save(); return out(res, 200, pub(true));
