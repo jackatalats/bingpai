@@ -127,6 +127,9 @@ server.on('upgrade', (req, sock) => {
       bcast(r, { t: 'p', id: me.id, d: {} }, me);
     } else if (m.t === 'p' && me.room && m.d && typeof m.d === 'object') {
       Object.assign(me.p, m.d); bcast(rooms.get(me.room), { t: 'p', id: me.id, d: m.d }, me);
+    } else if (m.t === 'v' && me.room && typeof m.a === 'string' && m.a.length < 6000 && Array.isArray(m.to)) {
+      /* 队友语音：只转给指定的队友，不存 */const r = rooms.get(me.room); if (!r) return; const s2 = frame(JSON.stringify({ t: 'v', id: me.id, a: m.a, q: m.q | 0 }));
+      for (const id of m.to.slice(0, 7)) { const c = r.get(id); if (c && c !== me) { try { c.sock.write(s2); } catch (e) {} } }
     } else if (m.t === 'leave') leave();
   }, () => { leave(); try { sock.end(); } catch (e) {} }));
   sock.on('close', () => { leave(); conns.delete(me); }); sock.on('error', () => { leave(); conns.delete(me); });
