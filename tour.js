@@ -3,6 +3,7 @@
 // 数据都在 data/ 目录：tour.json（账号、赛程、结果）、replays/<比赛号>.bin（录像，压缩后的原样数据）。
 'use strict';
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
+let RANK = null; try { RANK = require('./rank.js'); } catch (e) {} /* 排位账号：选手位可以绑定一个排位账号，用它直接登录比赛 */
 const DIR = path.join(__dirname, 'data'), RDIR = path.join(DIR, 'replays'), FILE = path.join(DIR, 'tour.json');
 const NP = 12; // 最多 12 个选手位；管理员勾「参赛」的才排进赛程（老数据前 8 个默认参赛）
 const TYPES = { '1v1': 1, '2v2': 2, '3v3': 3 };
@@ -86,9 +87,10 @@ function body(req, max) {
 }
 function out(res, code, obj) { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); }
 function who(tok) { const t = tok && D.tokens[tok]; return t ? t : null; }
+function pname(p) { const n = p.uid != null && RANK ? RANK.nameOf(p.uid) : null; return n || p.name; }
 function sideOf(m, pid) { return m.t[0].includes(pid) ? 0 : m.t[1].includes(pid) ? 1 : -1; }
 function pub(isAdmin) {
-  return { players: D.players.map(p => ({ id: p.id, name: p.name, on: p.on, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
+  return { players: D.players.map(p => ({ id: p.id, name: pname(p), on: p.on, bound: p.uid != null, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
     matches: D.matches.map(m => ({ id: m.id, round: m.round, type: m.type, t: m.t, seed: m.seed, size: m.size, mt: m.mt, era: m.era != null ? m.era : ((D.settings[m.type] || {}).era | 0), ready: m.ready, fac: m.fac, host: m.host, room: m.room, st: m.st, res: m.res, rep: m.rep, conflict: m.conflict || false })) };
 }
 function settle(m) {
@@ -121,9 +123,12 @@ async function handle(req, res, u) {
     }
     const B = JSON.parse((await body(req, 64 * 1024)).toString('utf8') || '{}');
     if (u === '/api/login') {
+      if (B.rk) { /* 用排位账号登录：找绑定了这个账号的选手位 */const r = RANK && RANK.byTok(String(B.rk)); if (!r) return out(res, 403, { err: '排位账号没登录' });
+        const pl = D.players.find(x => x.uid === r.uid); if (!pl) return out(res, 403, { err: '你的账号「' + r.name + '」还没被管理员加进比赛' });
+        const tok = rid(12); D.tokens[tok] = { pid: pl.id }; save(); return out(res, 200, { tok }); }
       const name = String(B.name || ''), p = String(B.pin || '');
       if (name === 'admin' || name === '管理员') { if (p !== D.admin.pin) return out(res, 403, { err: '密码不对' }); const tok = rid(12); D.tokens[tok] = { pid: -1, admin: 1 }; save(); return out(res, 200, { tok }); }
-      const pl = D.players.find(x => x.name === name || String(x.id) === name);
+      const pl = D.players.find(x => pname(x) === name || String(x.id) === name);
       if (!pl || pl.pin !== p) return out(res, 403, { err: '名字或密码不对' });
       const tok = rid(12); D.tokens[tok] = { pid: pl.id }; save(); return out(res, 200, { tok });
     }
@@ -152,7 +157,11 @@ async function handle(req, res, u) {
     if (u === '/api/admin') {
       if (!w.admin) return out(res, 403, { err: '只有管理员能操作' });
       const a = B.act;
-      if (a === 'names') { (B.names || []).slice(0, NP).forEach((n, i) => { n = String(n || '').trim().slice(0, 16); if (n && !D.players.some((p, j) => j !== i && p.name === n)) D.players[i].name = n; }); if (Array.isArray(B.on)) B.on.slice(0, NP).forEach((v, i) => { D.players[i].on = !!v; }); }
+      if (a === 'bind') { /* 选手位绑定排位账号（空着就解绑） */const p = D.players[+B.pid]; if (!p) return out(res, 404, { err: '没有这个位置' });
+        const nm = String(B.name || '').trim(); if (!nm) { delete p.uid; } else { const r = RANK && RANK.byName(nm); if (!r) return out(res, 400, { err: '没有叫「' + nm + '」的排位账号' }); if (D.players.some(x => x !== p && x.uid === r.uid)) return out(res, 400, { err: '这个账号已经绑在别的位置上了' }); p.uid = r.uid; p.on = true; }
+        for (const k in D.tokens) if (D.tokens[k].pid === p.id) delete D.tokens[k]; }
+      else if (a === 'rkreset') { /* 排位账号忘了密码：管理员重置成 6 位数字 */const r = RANK && RANK.resetPw(B.name); if (!r) return out(res, 400, { err: '没有这个排位账号' }); save(); return out(res, 200, { ...pub(true), rkreset: r }); }
+      else if (a === 'names') { (B.names || []).slice(0, NP).forEach((n, i) => { n = String(n || '').trim().slice(0, 16); if (n && !D.players.some((p, j) => j !== i && p.name === n)) D.players[i].name = n; }); if (Array.isArray(B.on)) B.on.slice(0, NP).forEach((v, i) => { D.players[i].on = !!v; }); }
       else if (a === 'repin') { const p = D.players[+B.pid]; if (p) { p.pin = pin(); for (const k in D.tokens) if (D.tokens[k].pid === p.id) delete D.tokens[k]; } }
       else if (a === 'round') { if (!TYPES[B.type]) return out(res, 400, { err: '类型不对' }); if (!newRound(B.type)) return out(res, 400, { err: '参赛人数不够排 ' + B.type }); }
       else if (a === 'allrounds') { /* 一次把剩下的轮次排完（每种 3 轮） */if (!TYPES[B.type]) return out(res, 400, { err: '类型不对' }); let k = 0; while (D.rounds.filter(r => r.type === B.type && !r.custom).length < 3 && k++ < 3) if (!newRound(B.type)) return out(res, 400, { err: '参赛人数不够排 ' + B.type }); }

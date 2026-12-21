@@ -147,4 +147,10 @@ async function handle(req, res, u) {
   } catch (e) { out(res, 500, { err: '服务器出错：' + e.message }); }
 }
 load();
-module.exports = { handle, counts };
+/* 给比赛模块用：排位账号就是大家唯一的账号 */
+function byTok(tok) { const uid = who(tok); return uid == null ? null : { uid, name: user(uid).name }; }
+function byName(name) { const n = String(name || '').trim().toLowerCase(); const u = D.users.find(x => x.name.toLowerCase() === n); return u ? { uid: u.id, name: u.name } : null; }
+function nameOf(uid) { const u = user(uid); return u ? u.name : null; }
+function resetPw(name) { const r = byName(name); if (!r) return null; const u = user(r.uid), pw = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  u.salt = rid(8); u.ph = hash(pw, u.salt); for (const k in D.tokens) if (D.tokens[k] === r.uid) delete D.tokens[k]; save(); return { name: u.name, pw }; }
+module.exports = { handle, counts, byTok, byName, nameOf, resetPw };
