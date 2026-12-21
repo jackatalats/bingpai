@@ -1,23 +1,27 @@
 // 兵牌战役 · 比赛管理（只在公网模式下启用，由 server.js 加载）
-// 8 个固定账号；1v1 瑞士轮、2v2 每轮换搭档；排程、自动分房、记录结果、保存录像。
+// 最多 12 个账号（管理员勾选参赛）；1v1 瑞士轮、2v2 / 3v3 每轮换队友；排程、自动分房、记录结果、保存录像。
 // 数据都在 data/ 目录：tour.json（账号、赛程、结果）、replays/<比赛号>.bin（录像，压缩后的原样数据）。
 'use strict';
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const DIR = path.join(__dirname, 'data'), RDIR = path.join(DIR, 'replays'), FILE = path.join(DIR, 'tour.json');
-const NP = 8;
+const NP = 12; // 最多 12 个选手位；管理员勾「参赛」的才排进赛程（老数据前 8 个默认参赛）
+const TYPES = { '1v1': 1, '2v2': 2, '3v3': 3 };
 const pin = () => String(crypto.randomInt(0, 10000)).padStart(4, '0');
 const rid = (n) => crypto.randomBytes(n).toString('hex');
 const code4 = () => { const a = 'abcdefghjkmnpqrstuvwxyz23456789'; let s = ''; for (let i = 0; i < 4; i++) s += a[crypto.randomInt(0, a.length)]; return s; };
 
 let D = null;
 function fresh() {
-  return { v: 1, admin: { pin: pin() }, players: Array.from({ length: NP }, (_, i) => ({ id: i, name: '选手' + (i + 1), pin: pin() })),
-    rounds: [], matches: [], tokens: {}, settings: { '1v1': { size: 'm', mt: 'm' }, '2v2': { size: 'l', mt: 'l' } } };
+  return { v: 1, admin: { pin: pin() }, players: Array.from({ length: NP }, (_, i) => ({ id: i, name: '选手' + (i + 1), pin: pin(), on: i < 8 })),
+    rounds: [], matches: [], tokens: {}, settings: { '1v1': { size: 'm', mt: 'm' }, '2v2': { size: 'l', mt: 'l' }, '3v3': { size: 'l', mt: 'l' } } };
 }
 function load() {
   try { fs.mkdirSync(RDIR, { recursive: true }); } catch (e) {}
   try { D = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch (e) { D = null; }
   if (!D || !Array.isArray(D.players)) { D = fresh(); save(); }
+  /* 老数据升级：补到 12 个位置、加 3v3 设置 */for (const p of D.players) if (p.on === undefined) p.on = true;
+  while (D.players.length < NP) D.players.push({ id: D.players.length, name: '选手' + (D.players.length + 1), pin: pin(), on: false });
+  D.settings = D.settings || {}; if (!D.settings['3v3']) D.settings['3v3'] = { size: 'l', mt: 'l' }; save();
   console.log('比赛管理已启用。管理员密码：' + D.admin.pin + '（在 data/tour.json 里也能看到）');
 }
 let saveT = null;
@@ -26,14 +30,16 @@ function save() { clearTimeout(saveT); saveT = setTimeout(() => { try { fs.write
 // ---------- 赛程 ----------
 function played1v1() { const P = new Set(); for (const m of D.matches) if (m.type === '1v1') P.add(m.t[0][0] + '-' + m.t[1][0]).add(m.t[1][0] + '-' + m.t[0][0]); return P; }
 function wins(pid, type) { let w = 0; for (const m of D.matches) if (m.type === type && m.res && m.res.win != null && m.t[m.res.win].includes(pid)) w++; return w; }
+function games(pid, type) { let g = 0; for (const m of D.matches) if (m.type === type && (m.t[0].includes(pid) || m.t[1].includes(pid))) g++; return g; }
 function newRound(type) {
-  const ids = D.players.map(p => p.id), n = D.rounds.filter(r => r.type === type && !r.custom).length;
+  const ids = D.players.filter(p => p.on).map(p => p.id), n = D.rounds.filter(r => r.type === type && !r.custom).length, k = TYPES[type];
   let teams = [];
   if (type === '1v1') {
-    // 瑞士轮：第一轮随机配对；之后按胜场排序，尽量不和打过的人再打
+    // 瑞士轮：第一轮随机配对；之后按胜场排序，尽量不和打过的人再打；人数是单数时轮空一个（打得最多的优先轮空）
     let order = ids.slice();
     if (n === 0) order.sort(() => Math.random() - 0.5);
     else order.sort((a, b) => wins(b, '1v1') - wins(a, '1v1') || Math.random() - 0.5);
+    if (order.length % 2) { const bye = order.slice().sort((a, b) => games(b, '1v1') - games(a, '1v1') || Math.random() - 0.5)[0]; order = order.filter(x => x !== bye); }
     const P = played1v1();
     for (let tr = 0; tr < 60; tr++) { /* 一次排完几轮时胜场都是 0：多试几次，找一个完全不重复对手的配对 */
       const used = new Set(); let rep = 0; teams = [];
@@ -47,14 +53,19 @@ function newRound(type) {
       if (!rep) break; order.sort(() => Math.random() - 0.5);
     }
   } else {
-    // 2v2：圆桌法分搭档，每轮的搭档都不重复；开局把选手顺序打乱一次并记住
-    if (!D.order2 || D.order2.length !== NP) D.order2 = ids.slice().sort(() => Math.random() - 0.5);
-    const o = D.order2, k = n % (NP - 1), ring = o.slice(1), pairs = [];
-    const rot = ring.slice(k).concat(ring.slice(0, k));
-    pairs.push([o[0], rot[0]]);
-    for (let i = 1; i < NP / 2; i++) pairs.push([rot[i], rot[NP - 1 - i]]);
-    pairs.sort(() => Math.random() - 0.5);
-    for (let i = 0; i + 1 < pairs.length; i += 2) teams.push([pairs[i], pairs[i + 1]]);
+    // 2v2 / 3v3：每轮换队友。随机试几百种分法，挑「和以前队友重复最少、轮空最公平」的一种；凑不满一场的人这轮轮空
+    const mates = new Map(); for (const m of D.matches) if (m.type === type) for (const t of m.t) for (const a of t) for (const b of t) if (a !== b) mates.set(a + '-' + b, (mates.get(a + '-' + b) || 0) + 1);
+    const per = 2 * k, nm = Math.floor(ids.length / per); if (!nm) return null;
+    let best = null, bs = 1e9;
+    for (let tr = 0; tr < 400; tr++) {
+      const o = ids.slice().sort(() => Math.random() - 0.5), play = o.slice(0, nm * per), sit = o.slice(nm * per);
+      let sc = 0;
+      for (const p of sit) sc -= games(p, type) * 4; /* 打得多的人优先轮空 */
+      const T = []; for (let i = 0; i < play.length; i += k) T.push(play.slice(i, i + k));
+      for (const t of T) for (const a of t) for (const b of t) if (a < b) sc += 20 * (mates.get(a + '-' + b) || 0);
+      if (sc < bs) { bs = sc; best = T; }
+    }
+    for (let i = 0; i + 1 < best.length; i += 2) teams.push([best[i], best[i + 1]]);
   }
   const r = { id: D.rounds.length + 1, type, no: n + 1, at: Date.now() };
   D.rounds.push(r);
@@ -77,7 +88,7 @@ function out(res, code, obj) { res.writeHead(code, { 'Content-Type': 'applicatio
 function who(tok) { const t = tok && D.tokens[tok]; return t ? t : null; }
 function sideOf(m, pid) { return m.t[0].includes(pid) ? 0 : m.t[1].includes(pid) ? 1 : -1; }
 function pub(isAdmin) {
-  return { players: D.players.map(p => ({ id: p.id, name: p.name, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
+  return { players: D.players.map(p => ({ id: p.id, name: p.name, on: p.on, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
     matches: D.matches.map(m => ({ id: m.id, round: m.round, type: m.type, t: m.t, seed: m.seed, size: m.size, mt: m.mt, era: m.era != null ? m.era : ((D.settings[m.type] || {}).era | 0), ready: m.ready, fac: m.fac, host: m.host, room: m.room, st: m.st, res: m.res, rep: m.rep, conflict: m.conflict || false })) };
 }
 function settle(m) {
@@ -141,13 +152,13 @@ async function handle(req, res, u) {
     if (u === '/api/admin') {
       if (!w.admin) return out(res, 403, { err: '只有管理员能操作' });
       const a = B.act;
-      if (a === 'names') { (B.names || []).slice(0, NP).forEach((n, i) => { n = String(n || '').trim().slice(0, 16); if (n && !D.players.some((p, j) => j !== i && p.name === n)) D.players[i].name = n; }); }
+      if (a === 'names') { (B.names || []).slice(0, NP).forEach((n, i) => { n = String(n || '').trim().slice(0, 16); if (n && !D.players.some((p, j) => j !== i && p.name === n)) D.players[i].name = n; }); if (Array.isArray(B.on)) B.on.slice(0, NP).forEach((v, i) => { D.players[i].on = !!v; }); }
       else if (a === 'repin') { const p = D.players[+B.pid]; if (p) { p.pin = pin(); for (const k in D.tokens) if (D.tokens[k].pid === p.id) delete D.tokens[k]; } }
-      else if (a === 'round') { if (B.type !== '1v1' && B.type !== '2v2') return out(res, 400, { err: '类型不对' }); newRound(B.type); }
-      else if (a === 'allrounds') { /* 一次把剩下的轮次排完（每种 3 轮） */if (B.type !== '1v1' && B.type !== '2v2') return out(res, 400, { err: '类型不对' }); let k = 0; while (D.rounds.filter(r => r.type === B.type && !r.custom).length < 3 && k++ < 3) newRound(B.type); }
+      else if (a === 'round') { if (!TYPES[B.type]) return out(res, 400, { err: '类型不对' }); if (!newRound(B.type)) return out(res, 400, { err: '参赛人数不够排 ' + B.type }); }
+      else if (a === 'allrounds') { /* 一次把剩下的轮次排完（每种 3 轮） */if (!TYPES[B.type]) return out(res, 400, { err: '类型不对' }); let k = 0; while (D.rounds.filter(r => r.type === B.type && !r.custom).length < 3 && k++ < 3) if (!newRound(B.type)) return out(res, 400, { err: '参赛人数不够排 ' + B.type }); }
       else if (a === 'custom') { /* 管理员手动加一场：指定双方选手 */const A = (B.a || []).map(Number), Bb = (B.b || []).map(Number), all = A.concat(Bb);
-        if (!A.length || A.length !== Bb.length || A.length > 2 || new Set(all).size !== all.length || all.some(x => !D.players.some(p => p.id === x))) return out(res, 400, { err: '双方人数要一样（1 或 2 人），而且不能重复' });
-        const type = A.length === 1 ? '1v1' : '2v2', st = D.settings[type] || { size: 'm', mt: 'm' }, era = [0, 1, 2].includes(+B.era) ? +B.era : (st.era | 0);
+        if (!A.length || A.length !== Bb.length || A.length > 3 || new Set(all).size !== all.length || all.some(x => !D.players.some(p => p.id === x))) return out(res, 400, { err: '双方人数要一样（1～3 人），而且不能重复' });
+        const type = A.length + 'v' + A.length, st = D.settings[type] || { size: 'm', mt: 'm' }, era = [0, 1, 2].includes(+B.era) ? +B.era : (st.era | 0);
         const sz = ['s', 'm', 'l'].includes(B.size) ? B.size : st.size, mt = ['s', 'm', 'l'].includes(B.mt) ? B.mt : st.mt;
         const r = { id: D.rounds.length + 1, type, no: D.rounds.filter(x => x.custom).length + 1, custom: 1, at: Date.now() }; D.rounds.push(r);
         D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: [A, Bb], seed: rid(3), size: sz, mt, era, ready: {}, fac: {}, host: null, room: null, st: 'wait', res: null, reps: {}, rep: false, at: Date.now() }); save(); }
@@ -160,7 +171,7 @@ async function handle(req, res, u) {
         if (['s', 'm', 'l'].includes(B.size)) m.size = B.size; if (['s', 'm', 'l'].includes(B.mt)) m.mt = B.mt;
         if ([0, 1, 2].includes(+B.era) && +B.era !== (m.era | 0)) { m.era = +B.era; m.fac = {}; m.ready = {}; m.host = null; } }
       else if (a === 'delround') { const r = D.rounds[D.rounds.length - 1]; if (r) { D.matches = D.matches.filter(m => m.round !== r.id); D.rounds.pop(); } }
-      else if (a === 'settings') { for (const t of ['1v1', '2v2']) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; D.settings[t] = { size: s.size, mt: s.mt, era }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; } } } }
+      else if (a === 'settings') { for (const t of Object.keys(TYPES)) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; D.settings[t] = { size: s.size, mt: s.mt, era }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; } } } }
       else if (a === 'reset') { const keep = D.players, ad = D.admin; D = fresh(); D.players = keep; D.admin = ad; }
       else return out(res, 400, { err: '未知操作' });
       save(); return out(res, 200, pub(true));

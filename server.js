@@ -14,6 +14,8 @@ const PUBLIC = process.argv.includes('--public') || process.env.BP_PUBLIC === '1
 const MAX_ROOMS = 300, MAX_CONNS = 800;
 // 比赛管理（账号、赛程、结果、录像）：只在公网模式下启用，代码在 tour.js
 const TOUR = PUBLIC && fs.existsSync(path.join(__dirname, 'tour.js')) ? require('./tour.js') : null;
+// 排位匹配（自己注册账号、按时代排队、Elo 积分）：也只在公网模式下启用，代码在 rank.js
+const RANK = PUBLIC && fs.existsSync(path.join(__dirname, 'rank.js')) ? require('./rank.js') : null;
 let GAME = process.env.BP_GAME || [path.join(__dirname, 'index.html'), path.join(__dirname, '..', 'index.html')].find(f => fs.existsSync(f)) || path.join(__dirname, 'index.html');
 
 function lanIPs() {
@@ -30,11 +32,54 @@ function page() {
   const inj = `<script>window.BP_LAN=${JSON.stringify(PUBLIC ? { port: PORT, pub: 1, ips: [] } : { port: PORT, ips: lanIPs() })};</script>`;
   return html.includes('<head>') ? html.replace('<head>', '<head>' + inj) : inj + html;
 }
+// ---------- 小壳：网页大头从 CDN（GitHub 镜像）下，服务器只发几 KB ----------
+// update.sh 换网页时会写 cdn.txt（提交号 分块数 校验码）；校验码和本地 index.html 对得上才用小壳，否则照旧整页发。
+let SHELL = { key: '', html: null };
+function shellPage() {
+  if (!PUBLIC) return null;
+  try {
+    const cf = path.join(path.dirname(GAME), 'cdn.txt'); if (!fs.existsSync(cf)) return null;
+    const st = fs.statSync(GAME), cs = fs.statSync(cf), key = st.mtimeMs + ':' + st.size + ':' + cs.mtimeMs;
+    if (SHELL.key === key) return SHELL.html;
+    const [c, n, sum] = fs.readFileSync(cf, 'utf8').trim().split(/\s+/);
+    const real = crypto.createHash('sha256').update(fs.readFileSync(GAME)).digest('hex');
+    SHELL = { key, html: null };
+    if (!/^[0-9a-f]{7,40}$/.test(c || '') || !(+n > 0) || sum !== real) return null;
+    const lan = JSON.stringify({ port: PORT, pub: 1, ips: [] });
+    SHELL.html = `<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>兵牌战役</title>
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="apple-mobile-web-app-capable" content="yes">
+<style>html,body{margin:0;height:100%;background:#2a1e14;color:#e9d9b4;font:16px/1.6 "PingFang SC","Microsoft YaHei",sans-serif}#ld{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}#bar{width:220px;height:8px;border-radius:4px;background:#4a3826;overflow:hidden}#bar i{display:block;height:100%;width:0;background:#c9a24a;transition:width .2s}</style></head>
+<body><div id="ld"><div>兵牌战役 · 正在载入</div><div id="bar"><i></i></div><div id="tx" style="font-size:13px;opacity:.75"></div></div>
+<script>(function(){var C=${JSON.stringify(c)},N=${+n},SUM=${JSON.stringify(sum)},LAN=${lan};
+var H=['https://fastly.jsdelivr.net','https://gcore.jsdelivr.net','https://cdn.jsdelivr.net'],bar=document.querySelector('#bar i'),tx=document.getElementById('tx');
+function full(){location.replace('/?full=1');}
+function sha(b){var K=[],H0=[],p=2,n=0;function f(x){return(x-Math.floor(x))*4294967296|0}while(n<64){for(var q=2;q*q<=p;q++)if(p%q==0)break;if(q*q>p){if(n<8)H0[n]=f(Math.pow(p,1/2));K[n++]=f(Math.pow(p,1/3));}p++;}
+ var l=b.length,L=((l+9+63)>>6)<<6,m=new Uint8Array(L);m.set(b);m[l]=128;var bl=l*8;for(var i=0;i<4;i++)m[L-1-i]=(bl/Math.pow(2,8*i))&255;var W=new Int32Array(64),h=H0.slice();
+ for(var o=0;o<L;o+=64){for(i=0;i<16;i++)W[i]=m[o+i*4]<<24|m[o+i*4+1]<<16|m[o+i*4+2]<<8|m[o+i*4+3];for(i=16;i<64;i++){var a=W[i-15],c=W[i-2];W[i]=((a>>>7|a<<25)^(a>>>18|a<<14)^a>>>3)+W[i-7]+((c>>>17|c<<15)^(c>>>19|c<<13)^c>>>10)+W[i-16]|0;}
+  var A=h[0],B=h[1],Cc=h[2],D=h[3],E=h[4],F=h[5],G=h[6],Hh=h[7];for(i=0;i<64;i++){var t1=Hh+((E>>>6|E<<26)^(E>>>11|E<<21)^(E>>>25|E<<7))+(E&F^~E&G)+K[i]+W[i]|0,t2=((A>>>2|A<<30)^(A>>>13|A<<19)^(A>>>22|A<<10))+(A&B^A&Cc^B&Cc)|0;Hh=G;G=F;F=E;E=D+t1|0;D=Cc;Cc=B;B=A;A=t1+t2|0;}
+  h[0]=h[0]+A|0;h[1]=h[1]+B|0;h[2]=h[2]+Cc|0;h[3]=h[3]+D|0;h[4]=h[4]+E|0;h[5]=h[5]+F|0;h[6]=h[6]+G|0;h[7]=h[7]+Hh|0;}
+ var s='';for(i=0;i<8;i++)s+=('00000000'+(h[i]>>>0).toString(16)).slice(-8);return s;}
+function idb(){return new Promise(function(r){try{var q=indexedDB.open('bp-shell',1);q.onupgradeneeded=function(){q.result.createObjectStore('f');};q.onsuccess=function(){r(q.result);};q.onerror=function(){r(null);};}catch(e){r(null);}});}
+function iget(db,k){return new Promise(function(r){if(!db)return r(null);try{var q=db.transaction('f').objectStore('f').get(k);q.onsuccess=function(){r(q.result||null);};q.onerror=function(){r(null);};}catch(e){r(null);}});}
+function iput(db,k,v){try{var s=db.transaction('f','readwrite').objectStore('f');s.clear();s.put(v,k);}catch(e){}}
+function get(i,hi){var nm='p'+('0'+i).slice(-2);return new Promise(function(res,rej){var x=new XMLHttpRequest();x.open('GET',H[hi]+'/gh/jackatalats/bingpai@'+C+'/parts/'+nm);x.responseType='arraybuffer';x.timeout=25000;
+ x.onload=function(){x.status==200?res(new Uint8Array(x.response)):rej();};x.onerror=x.ontimeout=function(){rej();};x.send();}).catch(function(){if(hi+1<H.length)return get(i,hi+1);throw 0;});}
+function run(u8){var html=new TextDecoder('utf-8').decode(u8),inj='<script>window.BP_LAN='+JSON.stringify(LAN)+';<\\/script>';html=html.indexOf('<head>')>=0?html.replace('<head>','<head>'+inj):inj+html;document.open();document.write(html);document.close();}
+idb().then(function(db){return iget(db,SUM).then(function(hit){if(hit){run(new Uint8Array(hit));return;}
+ var got=0,P=[];for(var i=0;i<N;i++)P.push(get(i,0).then(function(b){got++;bar.style.width=(got/N*100)+'%';tx.textContent=got+' / '+N;return b;}));
+ var to=setTimeout(full,60000);
+ Promise.all(P).then(function(L){clearTimeout(to);var t=0;L.forEach(function(b){t+=b.length;});var u=new Uint8Array(t),o=0;L.forEach(function(b){u.set(b,o);o+=b.length;});
+  tx.textContent='校验中…';setTimeout(function(){if(sha(u)!==SUM){full();return;}if(db)iput(db,SUM,u.buffer);run(u);},20);}).catch(function(){clearTimeout(to);full();});});});
+})();</script></body></html>`;
+    return SHELL.html;
+  } catch (e) { return null; }
+}
 const server = http.createServer((req, res) => {
   const u = req.url.split('?')[0];
+  if (RANK && u.startsWith('/api/rk/')) { RANK.handle(req, res, u); return; }
   if (TOUR && u.startsWith('/api/')) { TOUR.handle(req, res, u); return; }
   if (u === '/' || u === '/index.html') {
-    try { const b = page(); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(b); }
+    try { const sh = req.url.includes('full=1') ? null : shellPage(); const b = sh || page(); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(b); }
     catch (e) { res.writeHead(500); res.end('找不到游戏文件：' + GAME); }
   } else if (STATIC[u]) {
     // 添加到主屏幕用的图标和应用清单：放在 index.html 旁边；没有就回 404，不影响游戏
