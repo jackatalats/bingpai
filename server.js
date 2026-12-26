@@ -3,7 +3,7 @@
 // 作用：1) 把游戏网页发给同一局域网里的浏览器；2) 用 WebSocket 在房间里转发各玩家的状态（presence）。
 // 游戏逻辑全部在房主的游戏里跑，服务器只负责转发。
 'use strict';
-const http = require('http'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto'), dgram = require('dgram');
+const http = require('http'), fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto'), dgram = require('dgram'), zlib = require('zlib');
 const DISC_PORT = 8738;                      // 局域网广播发现房间用的 UDP 端口
 const SID = crypto.randomBytes(4).toString('hex'); // 本服务器的随机编号，用来认出自己的广播
 
@@ -110,25 +110,33 @@ function accept(req, sock) {
   const key = req.headers['sec-websocket-key'];
   if (!key) { sock.destroy(); return null; }
   const acc = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + acc + '\r\n\r\n');
+  // 压缩：浏览器支持就开（战场数据能压到四分之一）。iOS 15 的浏览器压缩有毛病，会断线，跳过
+  const zip = /permessage-deflate/.test(req.headers['sec-websocket-extensions'] || '') && !/OS 15_|Version\/15\./.test(req.headers['user-agent'] || '');
+  sock.zip = zip;
+  sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + acc + (zip ? '\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover' : '') + '\r\n\r\n');
   sock.setNoDelay(true);
   return sock;
 }
-function frame(str) {
-  const p = Buffer.from(str, 'utf8'), n = p.length;
+const TAIL = Buffer.from([0, 0, 0xff, 0xff]);
+function head(op, n) {
   let h;
   if (n < 126) { h = Buffer.alloc(2); h[1] = n; }
   else if (n < 65536) { h = Buffer.alloc(4); h[1] = 126; h.writeUInt16BE(n, 2); }
   else { h = Buffer.alloc(10); h[1] = 127; h.writeBigUInt64BE(BigInt(n), 2); }
-  h[0] = 0x81; return Buffer.concat([h, p]);
+  h[0] = op; return h;
 }
-function reader(onText, onClose) {
-  let buf = Buffer.alloc(0), parts = [];
+function frame(str, zip) {
+  let p = Buffer.from(str, 'utf8'), op = 0x81;
+  if (zip && p.length > 256) { p = zlib.deflateRawSync(p, { level: 4, finishFlush: zlib.constants.Z_SYNC_FLUSH }); p = p.slice(0, p.length - 4); op = 0xc1; }
+  return Buffer.concat([head(op, p.length), p]);
+}
+function reader(onText, onClose, onPong) {
+  let buf = Buffer.alloc(0), parts = [], zp = false;
   return chunk => {
     buf = Buffer.concat([buf, chunk]);
     for (;;) {
       if (buf.length < 2) return;
-      const fin = buf[0] & 0x80, op = buf[0] & 0x0f, masked = buf[1] & 0x80; let len = buf[1] & 0x7f, off = 2;
+      const fin = buf[0] & 0x80, rsv = buf[0] & 0x40, op = buf[0] & 0x0f, masked = buf[1] & 0x80; let len = buf[1] & 0x7f, off = 2;
       if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
       else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
       if (len > 4 * 1024 * 1024) { onClose(); return; }
@@ -137,8 +145,9 @@ function reader(onText, onClose) {
       const data = buf.slice(off, off + len); buf = buf.slice(off + len);
       if (mk) for (let i = 0; i < data.length; i++) data[i] ^= mk[i & 3];
       if (op === 0x8) { onClose(); return; }
+      if (op === 0xa) { if (onPong) onPong(data); continue; }
       if (op === 0x9) continue; // ping：浏览器不会主动发，忽略
-      if (op === 0x1 || op === 0x0) { parts.push(data); if (fin) { const s = Buffer.concat(parts).toString('utf8'); parts = []; onText(s); } }
+      if (op === 0x1 || op === 0x0) { if (op === 0x1) zp = !!rsv; parts.push(data); if (fin) { let b = Buffer.concat(parts); parts = []; if (zp) { try { b = zlib.inflateRawSync(Buffer.concat([b, TAIL]), { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: 4 * 1024 * 1024 }); } catch (e) { onClose(); return; } } onText(b.toString('utf8')); } }
     }
   };
 }
@@ -149,18 +158,41 @@ let nextId = 1;
 const conns = new Set();
 // 房间里的玩家每 1.5 秒会发一次心跳；20 秒没动静的连接（比如手机锁屏、直接断网）就清掉
 setInterval(() => { const now = Date.now(); for (const c of [...conns]) if (c.room && now - c.at > 20000) c.kill(); }, 5000).unref();
-function send(c, obj) { try { c.sock.write(frame(JSON.stringify(obj))); } catch (e) {} }
-function bcast(room, obj, except) { const s = frame(JSON.stringify(obj)); for (const c of room.values()) if (c !== except) { try { c.sock.write(s); } catch (e) {} } }
+function send(c, obj) { try { c.sock.write(frame(JSON.stringify(obj), c.sock.zip)); } catch (e) {} }
+function bcast(room, obj, except) { const s = JSON.stringify(obj), F = {}; for (const c of room.values()) if (c !== except) { const z = c.sock.zip ? 1 : 0; try { c.sock.write(F[z] || (F[z] = frame(s, z))); } catch (e) {} } }
+// 战场画面（snap / snaps）又大又勤，单独处理：
+// 1) 多人局里只发给每个人他自己那一边的画面；
+// 2) 每发一帧跟一个 ping，对方回了 pong 才算收到。路上最多压 4 帧，再多就先不发、只留最新的一份，网一通马上补上最新画面。
+//    （原来网一慢，旧画面全在路上排队，客人看到的是好几秒前的战场，越打越卡）
+const MAXF = 4;
+function heavy(d) { return d.snap || d.snaps; }
+function sideOf(host, c) { const g = host.p.cfg && host.p.cfg.asg; if (!Array.isArray(g) || !c.p.pid) return -1; const a = g.find(a => Array.isArray(a) && a[0] === c.p.pid); return a ? a[1] : -1; }
+function cutFor(from, c, d) {
+  if (!d.snaps || typeof d.snaps !== 'object') return d; const sd = sideOf(from, c); if (sd < 0 || !d.snaps[sd]) return d;
+  return Object.assign({}, d, { snaps: { [sd]: d.snaps[sd] } });
+}
+function ping(c) { c.sq = (c.sq + 1) >>> 0; const p = Buffer.alloc(4); p.writeUInt32BE(c.sq, 0); c.pt = c.pt || Date.now(); try { c.sock.write(Buffer.concat([head(0x89, 4), p])); } catch (e) {} }
+function flush(c) { if (!c.q.size || c.sq - c.ak >= MAXF) return; const Q = c.q; c.q = new Map(); let big = false; for (const [id, d] of Q) { send(c, { t: 'p', id, d }); if (heavy(d)) big = true; } if (big) ping(c); }
+function patch(room, from, d) {
+  const F = new Map(), big = heavy(d);
+  for (const c of room.values()) { if (c === from) continue;
+    if (c.sq !== c.ak && Date.now() - c.pt > 4000) { c.ak = c.sq; c.pt = 0; flush(c); } // 不回 pong 的客户端：别一直等
+    const x = big ? cutFor(from, c, d) : d, wait = c.q.get(from.id);
+    if (wait) { Object.assign(wait, x); continue; } // 这个人的旧画面还没发出去：并进去，只留最新的
+    if (big && c.sq - c.ak >= MAXF) { c.q.set(from.id, Object.assign({}, x)); continue; }
+    const z = c.sock.zip ? 1 : 0, k = z + ':' + (x === d ? 'a' : Object.keys(x.snaps)[0]); let f = F.get(k); if (!f) F.set(k, f = frame(JSON.stringify({ t: 'p', id: from.id, d: x }), z));
+    try { c.sock.write(f); } catch (e) {} if (big) ping(c); }
+}
 
 server.on('upgrade', (req, sock) => {
   if (!req.url.startsWith('/ws')) { sock.destroy(); return; }
   if (conns.size >= MAX_CONNS) { sock.destroy(); return; }
   if (!accept(req, sock)) return;
-  const me = { id: 'p' + (nextId++), sock, p: {}, room: null, at: Date.now() };
+  const me = { id: 'p' + (nextId++), sock, p: {}, room: null, at: Date.now(), q: new Map(), sq: 0, ak: 0, pt: 0 };
   conns.add(me);
   const leave = () => {
     if (!me.room) return; const r = rooms.get(me.room); if (!r) return;
-    r.delete(me.id); bcast(r, { t: 'x', id: me.id }); if (!r.size) rooms.delete(me.room); me.room = null;
+    r.delete(me.id); me.q.clear(); for (const c of r.values()) c.q.delete(me.id); bcast(r, { t: 'x', id: me.id }); if (!r.size) rooms.delete(me.room); me.room = null;
   };
   sock.on('data', reader(txt => {
     let m; try { m = JSON.parse(txt); } catch (e) { return; }
@@ -171,12 +203,12 @@ server.on('upgrade', (req, sock) => {
       send(me, { t: 'hello', id: me.id, peers: [...r.values()].filter(c => c !== me).map(c => ({ id: c.id, p: c.p })) });
       bcast(r, { t: 'p', id: me.id, d: {} }, me);
     } else if (m.t === 'p' && me.room && m.d && typeof m.d === 'object') {
-      Object.assign(me.p, m.d); bcast(rooms.get(me.room), { t: 'p', id: me.id, d: m.d }, me);
+      Object.assign(me.p, m.d); patch(rooms.get(me.room), me, m.d);
     } else if (m.t === 'v' && me.room && typeof m.a === 'string' && m.a.length < 6000 && Array.isArray(m.to)) {
-      /* 队友语音：只转给指定的队友，不存 */const r = rooms.get(me.room); if (!r) return; const s2 = frame(JSON.stringify({ t: 'v', id: me.id, a: m.a, q: m.q | 0 }));
-      for (const id of m.to.slice(0, 7)) { const c = r.get(id); if (c && c !== me) { try { c.sock.write(s2); } catch (e) {} } }
+      /* 队友语音：只转给指定的队友，不存 */const r = rooms.get(me.room); if (!r) return; const s2 = JSON.stringify({ t: 'v', id: me.id, a: m.a, q: m.q | 0 });
+      for (const id of m.to.slice(0, 7)) { const c = r.get(id); if (c && c !== me && c.sock.writableLength < 65536) { try { c.sock.write(frame(s2)); } catch (e) {} } }
     } else if (m.t === 'leave') leave();
-  }, () => { leave(); try { sock.end(); } catch (e) {} }));
+  }, () => { leave(); try { sock.end(); } catch (e) {} }, b => { if (b.length !== 4) return; const n = b.readUInt32BE(0); if (n > me.ak && n <= me.sq) { me.ak = n; me.at = Date.now(); me.pt = me.ak === me.sq ? 0 : Date.now(); flush(me); } }));
   sock.on('close', () => { leave(); conns.delete(me); }); sock.on('error', () => { leave(); conns.delete(me); });
   me.kill = () => { leave(); conns.delete(me); try { sock.destroy(); } catch (e) {} };
 });

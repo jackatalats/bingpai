@@ -109,6 +109,15 @@ function settle(m) {
 
 // ---------- 玩家上传的训练录像 ----------
 const TDIR = path.join(DIR, 'train'), TQ = { day: 0, n: new Map() };
+// 录像保存时限：玩家上传的留 7 天，比赛录像留 30 天；开服时和之后每小时清一次。要改天数就改这两个数
+const KEEP_TRAIN = 7, KEEP_MATCH = 30;
+function sweep() {
+  const now = Date.now(), old = (d, days) => { let n = []; try { for (const f of fs.readdirSync(d)) { const p = path.join(d, f), s = fs.statSync(p); if (s.isFile() && now - s.mtimeMs > days * 864e5) { fs.unlinkSync(p); n.push(f); } } } catch (e) {} return n; };
+  const a = old(TDIR, KEEP_TRAIN), b = old(RDIR, KEEP_MATCH);
+  if (b.length) { const S = new Set(b); for (const m of (D && D.matches) || []) if (m.rep && S.has(m.id + '.bin')) m.rep = false; save(); }
+  if (a.length || b.length) console.log('清理过期录像：上传的 ' + a.length + ' 局，比赛的 ' + b.length + ' 局');
+}
+setTimeout(sweep, 3000).unref(); setInterval(sweep, 36e5).unref();
 function trainList() { try { return fs.readdirSync(TDIR).filter(f => f.endsWith('.bpr')).sort().map(f => { const s = fs.statSync(path.join(TDIR, f)); return { f, n: s.size, at: s.mtimeMs }; }); } catch (e) { return []; } }
 function tarHead(name, size, at) { const h = Buffer.alloc(512); h.write(name.slice(0, 99), 0); h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116); h.write(size.toString(8).padStart(11, '0') + '\0', 124); h.write(Math.floor(at / 1000).toString(8).padStart(11, '0') + '\0', 136); h.write('        ', 148); h.write('0', 156); h.write('ustar\0' + '00', 257); let c = 0; for (const x of h) c += x; h.write(c.toString(8).padStart(6, '0') + '\0 ', 148); return h; }
 
