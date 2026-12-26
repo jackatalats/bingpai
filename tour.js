@@ -7,6 +7,7 @@ let RANK = null; try { RANK = require('./rank.js'); } catch (e) {} /* 排位账�
 const DIR = path.join(__dirname, 'data'), RDIR = path.join(DIR, 'replays'), FILE = path.join(DIR, 'tour.json');
 const NP = 12; // 最多 12 个选手位；管理员勾「参赛」的才排进赛程（老数据前 8 个默认参赛）
 const TYPES = { '1v1': 1, '2v2': 2, '3v3': 3 };
+const MODES = ['rt', 'we']; // rt 即时；we 同时下令（每回合限时）
 const pin = () => String(crypto.randomInt(0, 10000)).padStart(4, '0');
 const rid = (n) => crypto.randomBytes(n).toString('hex');
 const code4 = () => { const a = 'abcdefghjkmnpqrstuvwxyz23456789'; let s = ''; for (let i = 0; i < 4; i++) s += a[crypto.randomInt(0, a.length)]; return s; };
@@ -73,7 +74,7 @@ function newRound(type) {
   const st = D.settings[type] || { size: 'm', mt: 'm' };
   for (const t of teams) {
     const sw = Math.random() < 0.5; // 左右随机
-    D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: sw ? [t[1], t[0]] : t, seed: rid(3), size: st.size, mt: st.mt, era: st.era | 0,
+    D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: sw ? [t[1], t[0]] : t, seed: rid(3), size: st.size, mt: st.mt, era: st.era | 0, mode: st.mode === 'we' ? 'we' : 'rt',
       ready: {}, fac: {}, host: null, room: null, st: 'wait', res: null, reps: {}, rep: false, at: Date.now() });
   }
   save(); return r;
@@ -90,8 +91,8 @@ function who(tok) { const t = tok && D.tokens[tok]; return t ? t : null; }
 function pname(p) { const n = p.uid != null && RANK ? RANK.nameOf(p.uid) : null; return n || p.name; }
 function sideOf(m, pid) { return m.t[0].includes(pid) ? 0 : m.t[1].includes(pid) ? 1 : -1; }
 function pub(isAdmin) {
-  return { players: D.players.map(p => ({ id: p.id, name: pname(p), on: p.on, bound: p.uid != null, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
-    matches: D.matches.map(m => ({ id: m.id, round: m.round, type: m.type, t: m.t, seed: m.seed, size: m.size, mt: m.mt, era: m.era != null ? m.era : ((D.settings[m.type] || {}).era | 0), ready: m.ready, fac: m.fac, host: m.host, room: m.room, st: m.st, res: m.res, rep: m.rep, conflict: m.conflict || false })) };
+  return { train: isAdmin ? trainList().length + D.matches.filter(m => m.rep).length : undefined, players: D.players.map(p => ({ id: p.id, name: pname(p), on: p.on, bound: p.uid != null, pin: isAdmin ? p.pin : undefined })), rounds: D.rounds, settings: D.settings,
+    matches: D.matches.map(m => ({ id: m.id, round: m.round, type: m.type, t: m.t, seed: m.seed, size: m.size, mt: m.mt, era: m.era != null ? m.era : ((D.settings[m.type] || {}).era | 0), mode: m.mode === 'we' ? 'we' : 'rt', ready: m.ready, fac: m.fac, host: m.host, room: m.room, st: m.st, res: m.res, rep: m.rep, conflict: m.conflict || false })) };
 }
 function settle(m) {
   // 双方各报一次：意见一致就定；只有一方报了，先算暂定；不一致标出来等管理员
@@ -106,6 +107,11 @@ function settle(m) {
   m.st = 'done';
 }
 
+// ---------- 玩家上传的训练录像 ----------
+const TDIR = path.join(DIR, 'train'), TQ = { day: 0, n: new Map() };
+function trainList() { try { return fs.readdirSync(TDIR).filter(f => f.endsWith('.bpr')).sort().map(f => { const s = fs.statSync(path.join(TDIR, f)); return { f, n: s.size, at: s.mtimeMs }; }); } catch (e) { return []; } }
+function tarHead(name, size, at) { const h = Buffer.alloc(512); h.write(name.slice(0, 99), 0); h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116); h.write(size.toString(8).padStart(11, '0') + '\0', 124); h.write(Math.floor(at / 1000).toString(8).padStart(11, '0') + '\0', 136); h.write('        ', 148); h.write('0', 156); h.write('ustar\0' + '00', 257); let c = 0; for (const x of h) c += x; h.write(c.toString(8).padStart(6, '0') + '\0 ', 148); return h; }
+
 async function handle(req, res, u) {
   try {
     const q = new URL(req.url, 'http://x').searchParams;
@@ -115,7 +121,26 @@ async function handle(req, res, u) {
       if (!id || !fs.existsSync(f)) { res.writeHead(404); res.end(); return; }
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'max-age=3600' }); fs.createReadStream(f).pipe(res); return;
     }
+    if (u === '/api/train/all' && req.method === 'GET') { // 管理员打包下载玩家上传的录像（.tar）；win=1 只要人赢了电脑的，pvp=1 只要真人对战
+      const w = who(q.get('tok')); if (!w || !w.admin) return out(res, 403, { err: '没有权限' });
+      const L = trainList().filter(x => q.get('pvp') === '1' ? /-pvp-/.test(x.f) : q.get('win') === '1' ? /-w1-/.test(x.f) && !/-pvp-/.test(x.f) : true);
+      if (q.get('win') !== '1') try { // 比赛的录像本来就自动存着，一起打包（都是真人对战）
+        for (const f of fs.readdirSync(RDIR)) if (f.endsWith('.bin')) { const s = fs.statSync(path.join(RDIR, f)); L.push({ f: 'match-' + f.replace('.bin', '') + '-pvp.bpr', n: s.size, at: s.mtimeMs, p: path.join(RDIR, f) }); } } catch (e) {}
+      res.writeHead(200, { 'Content-Type': 'application/x-tar', 'Content-Disposition': 'attachment; filename="train.tar"', 'Cache-Control': 'no-store' });
+      for (const x of L) { let b; try { b = fs.readFileSync(x.p || path.join(TDIR, x.f)); } catch (e) { continue; } res.write(tarHead(x.f, b.length, x.at)); res.write(b); const r = b.length % 512; if (r) res.write(Buffer.alloc(512 - r)); }
+      res.end(Buffer.alloc(1024)); return;
+    }
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+    if (u === '/api/train') { // 玩家自愿上传的录像，用来训练电脑：不记名、不记地址；每个地址每天最多 20 局，总量满了删最旧的
+      const ra = String(req.socket.remoteAddress || ''), ip = /127\.0\.0\.1$|^::1$/.test(ra) ? String(req.headers['x-forwarded-for'] || ra).split(',').pop().trim() : ra, day = Math.floor(Date.now() / 864e5);
+      if (TQ.day !== day) { TQ.day = day; TQ.n.clear(); } const c = TQ.n.get(ip) || 0; if (c >= 20) return out(res, 429, { err: '今天传得够多啦，明天再来' });
+      TQ.n.set(ip, c + 1); const b = await body(req, 2 * 1024 * 1024); if (b.length < 200 || b[0] !== 0x1f || b[1] !== 0x8b) return out(res, 400, { err: '不是录像文件' });
+      let J; try { const z = require('zlib').gunzipSync(b, { maxOutputLength: 40 * 1024 * 1024 }); const n = z.readUInt32LE(0); J = JSON.parse(z.subarray(4, 4 + n).toString('utf8')); if (!J.cfg || !Array.isArray(J.man) || !Array.isArray(J.fr)) throw 0; } catch (e) { return out(res, 400, { err: '录像打不开' }); }
+      const cl = (v, n) => String(v == null ? '' : v).replace(/[^a-zA-Z0-9]/g, '').slice(0, n) || 'x', side = q.get('side') === '1' ? 1 : 0;
+      fs.mkdirSync(TDIR, { recursive: true }); fs.writeFileSync(path.join(TDIR, Date.now().toString(36) + '-' + cl(J.cfg.sc, 20) + '-' + cl(J.cfg.diff, 8) + '-s' + side + '-w' + (J.win === side ? 1 : 0) + (q.get('pvp') === '1' ? '-pvp' : '') + '-' + rid(3) + '.bpr'), b);
+      const L = trainList(); let t = L.reduce((a, x) => a + x.n, 0); while (t > 300 * 1024 * 1024 && L.length) { const x = L.shift(); t -= x.n; try { fs.unlinkSync(path.join(TDIR, x.f)); } catch (e) {} }
+      return out(res, 200, { ok: 1 });
+    }
     if (u === '/api/replay') { // 录像：原样保存（客户端已压缩），只收比赛里的选手传的
       const w = who(q.get('tok')), m = D.matches.find(x => x.id === q.get('mid'));
       if (!w || !m || (sideOf(m, w.pid) < 0 && !w.admin)) return out(res, 403, { err: '没有权限' });
@@ -170,17 +195,17 @@ async function handle(req, res, u) {
         const type = A.length + 'v' + A.length, st = D.settings[type] || { size: 'm', mt: 'm' }, era = [0, 1, 2].includes(+B.era) ? +B.era : (st.era | 0);
         const sz = ['s', 'm', 'l'].includes(B.size) ? B.size : st.size, mt = ['s', 'm', 'l'].includes(B.mt) ? B.mt : st.mt;
         const r = { id: D.rounds.length + 1, type, no: D.rounds.filter(x => x.custom).length + 1, custom: 1, at: Date.now() }; D.rounds.push(r);
-        D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: [A, Bb], seed: rid(3), size: sz, mt, era, ready: {}, fac: {}, host: null, room: null, st: 'wait', res: null, reps: {}, rep: false, at: Date.now() }); save(); }
+        D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: [A, Bb], seed: rid(3), size: sz, mt, era, mode: MODES.includes(B.mode) ? B.mode : st.mode === 'we' ? 'we' : 'rt', ready: {}, fac: {}, host: null, room: null, st: 'wait', res: null, reps: {}, rep: false, at: Date.now() }); save(); }
       else if (a === 'setres') { const m = D.matches.find(x => x.id === B.mid); if (!m) return out(res, 404, { err: '没有这场比赛' });
         if (B.win === 'void') { m.res = null; m.st = 'wait'; m.ready = {}; m.host = null; m.room = null; m.reps = {}; m.conflict = false; }
         else { const win = B.win === 0 || B.win === 1 ? B.win : null; m.res = { win, draw: win == null, pct: null, t: 0, by: 'admin', at: Date.now() }; m.st = 'done'; m.conflict = false; } }
       else if (a === 'reopen') { const m = D.matches.find(x => x.id === B.mid); if (m) { m.ready = {}; m.host = null; m.room = null; m.st = m.res ? 'done' : 'wait'; m.seed = rid(3); } }
       else if (a === 'editmatch') { /* 单独改某一场的规模、地图、时代（还没开打的才能改） */const m = D.matches.find(x => x.id === B.mid); if (!m) return out(res, 404, { err: '没有这场比赛' });
         if (m.st !== 'wait' || m.room || m.res) return out(res, 400, { err: '这场已经开打或打完了，先「作废重打」再改' });
-        if (['s', 'm', 'l'].includes(B.size)) m.size = B.size; if (['s', 'm', 'l'].includes(B.mt)) m.mt = B.mt;
+        if (['s', 'm', 'l'].includes(B.size)) m.size = B.size; if (['s', 'm', 'l'].includes(B.mt)) m.mt = B.mt; if (MODES.includes(B.mode)) m.mode = B.mode;
         if ([0, 1, 2].includes(+B.era) && +B.era !== (m.era | 0)) { m.era = +B.era; m.fac = {}; m.ready = {}; m.host = null; } }
       else if (a === 'delround') { const r = D.rounds[D.rounds.length - 1]; if (r) { D.matches = D.matches.filter(m => m.round !== r.id); D.rounds.pop(); } }
-      else if (a === 'settings') { for (const t of Object.keys(TYPES)) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; D.settings[t] = { size: s.size, mt: s.mt, era }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; } } } }
+      else if (a === 'settings') { for (const t of Object.keys(TYPES)) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; const mode = s.mode === 'we' ? 'we' : 'rt'; D.settings[t] = { size: s.size, mt: s.mt, era, mode }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; if (s.mode) m.mode = mode; } } } }
       else if (a === 'reset') { const keep = D.players, ad = D.admin; D = fresh(); D.players = keep; D.admin = ad; }
       else return out(res, 400, { err: '未知操作' });
       save(); return out(res, 200, pub(true));
