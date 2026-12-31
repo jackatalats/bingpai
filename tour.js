@@ -202,7 +202,7 @@ async function handle(req, res, u) {
       else if (a === 'custom') { /* 管理员手动加一场：指定双方选手 */const A = (B.a || []).map(Number), Bb = (B.b || []).map(Number), all = A.concat(Bb);
         if (!A.length || A.length !== Bb.length || A.length > 3 || new Set(all).size !== all.length || all.some(x => !D.players.some(p => p.id === x))) return out(res, 400, { err: '双方人数要一样（1～3 人），而且不能重复' });
         const type = A.length + 'v' + A.length, st = D.settings[type] || { size: 'm', mt: 'm' }, era = [0, 1, 2].includes(+B.era) ? +B.era : (st.era | 0);
-        const sz = ['s', 'm', 'l'].includes(B.size) ? B.size : st.size, mt = ['s', 'm', 'l'].includes(B.mt) ? B.mt : st.mt;
+        const sz = ['s', 'm', 'l'].includes(B.size) ? B.size : st.size, mt = ['s', 'm', 'l', 'h'].includes(B.mt) ? B.mt : st.mt;
         const r = { id: D.rounds.length + 1, type, no: D.rounds.filter(x => x.custom).length + 1, custom: 1, at: Date.now() }; D.rounds.push(r);
         D.matches.push({ id: 'm' + rid(3), round: r.id, type, t: [A, Bb], seed: rid(3), size: sz, mt, era, mode: MODES.includes(B.mode) ? B.mode : st.mode === 'we' ? 'we' : 'rt', ready: {}, fac: {}, host: null, room: null, st: 'wait', res: null, reps: {}, rep: false, at: Date.now() }); save(); }
       else if (a === 'setres') { const m = D.matches.find(x => x.id === B.mid); if (!m) return out(res, 404, { err: '没有这场比赛' });
@@ -211,10 +211,10 @@ async function handle(req, res, u) {
       else if (a === 'reopen') { const m = D.matches.find(x => x.id === B.mid); if (m) { m.ready = {}; m.host = null; m.room = null; m.st = m.res ? 'done' : 'wait'; m.seed = rid(3); } }
       else if (a === 'editmatch') { /* 单独改某一场的规模、地图、时代（还没开打的才能改） */const m = D.matches.find(x => x.id === B.mid); if (!m) return out(res, 404, { err: '没有这场比赛' });
         if (m.st !== 'wait' || m.room || m.res) return out(res, 400, { err: '这场已经开打或打完了，先「作废重打」再改' });
-        if (['s', 'm', 'l'].includes(B.size)) m.size = B.size; if (['s', 'm', 'l'].includes(B.mt)) m.mt = B.mt; if (MODES.includes(B.mode)) m.mode = B.mode;
+        if (['s', 'm', 'l'].includes(B.size)) m.size = B.size; if (['s', 'm', 'l', 'h'].includes(B.mt)) m.mt = B.mt; if (MODES.includes(B.mode)) m.mode = B.mode;
         if ([0, 1, 2].includes(+B.era) && +B.era !== (m.era | 0)) { m.era = +B.era; m.fac = {}; m.ready = {}; m.host = null; } }
       else if (a === 'delround') { const r = D.rounds[D.rounds.length - 1]; if (r) { D.matches = D.matches.filter(m => m.round !== r.id); D.rounds.pop(); } }
-      else if (a === 'settings') { for (const t of Object.keys(TYPES)) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; const mode = s.mode === 'we' ? 'we' : 'rt'; D.settings[t] = { size: s.size, mt: s.mt, era, mode }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; if (s.mode) m.mode = mode; } } } }
+      else if (a === 'settings') { for (const t of Object.keys(TYPES)) { const s = B.settings && B.settings[t]; if (s && ['s', 'm', 'l'].includes(s.size) && ['s', 'm', 'l', 'h'].includes(s.mt)) { const era = [0, 1, 2].includes(+s.era) ? +s.era : 0; const mode = s.mode === 'we' ? 'we' : 'rt'; D.settings[t] = { size: s.size, mt: s.mt, era, mode }; for (const m of D.matches) if (m.type === t && m.st === 'wait' && !m.room && !m.res) { if (m.era !== era) m.fac = {}; m.era = era; if (s.mode) m.mode = mode; } } } }
       else if (a === 'reset') { const keep = D.players, ad = D.admin; D = fresh(); D.players = keep; D.admin = ad; }
       else return out(res, 400, { err: '未知操作' });
       save(); return out(res, 200, pub(true));
